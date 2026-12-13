@@ -147,7 +147,7 @@ tap.test("late payment for an expired booking is refunded in full", async (t) =>
 	(Booking as any).findByPk = async () => record({ id: 7, status: BookingStatus.CANCELLED });
 	const calls = stubApi({ "POST /payments/pay_1/refund": { id: "rfnd_1", amount: 45000, status: "processed" } });
 	await RazorpayService(instance).handleWebhook("payment.captured", { payment: { entity: { id: "pay_1", order_id: "order_1", amount: 45000, status: "captured" } } });
-	t.ok(calls.some((c) => c.url === "/payments/pay_1/refund" && c.body.amount === 45000));
+	t.ok(calls.some((c) => c.url === "/payments/pay_1/refund" && Object.keys(c.body).length === 0), "full refund sends an empty body");
 	t.equal(payment.status, BookingPaymentStatus.REFUNDED);
 });
 
@@ -175,4 +175,31 @@ tap.test("missing keys give a clear 503 instead of crashing", async (t) => {
 	(Booking as any).findOne = async () => record({ id: 7, userId: 1, status: BookingStatus.PENDING_PAYMENT, totalPrice: 450, createdAt: new Date() });
 	(BookingPayment as any).findOne = async () => null;
 	await t.rejects(RazorpayService(noKeys).createOrder(1, 7), { statusCode: 503 });
+});
+
+tap.test("a refund Razorpay refuses is queued and retried later", async (t) => {
+	const hours = (h: number) => new Date(Date.now() + h * 3600 * 1000);
+	const payment = record({ bookingId: 7, razorpayPaymentId: "pay_1", amountPaise: 45000, status: BookingPaymentStatus.PAID, failureReason: null as string | null });
+	(BookingPayment as any).findOne = async () => payment;
+
+	// Razorpay answers 400 "invalid request sent" (e.g. not enough balance yet).
+	(axios as any).create = () => ({
+		post: async () => {
+			throw Object.assign(new Error("Request failed"), { response: { data: { error: { code: "BAD_REQUEST_ERROR", description: "invalid request sent" } } } });
+		},
+	});
+	const first = await RazorpayService(instance).refundOnCancellation(record({ id: 7, checkIn: hours(72) }) as any);
+	t.equal(first.refunded, false);
+	t.equal((first as any).retrying, true);
+	t.equal(payment.status, BookingPaymentStatus.PAID, "money still recorded as held");
+	t.match(payment.failureReason, /^REFUND_RETRY:45000: Payment provider error: invalid request sent/);
+
+	// Next scheduled run: Razorpay accepts it.
+	(BookingPayment as any).findAll = async () => [payment];
+	const calls = stubApi({ "POST /payments/pay_1/refund": { id: "rfnd_2", amount: 45000, status: "processed" } });
+	const result = await RazorpayService(instance).retryFailedRefunds();
+	t.same(result, { pending: 1, refunded: 1 });
+	t.same(calls[0].body, {});
+	t.equal(payment.status, BookingPaymentStatus.REFUNDED);
+	t.equal(payment.failureReason, null);
 });

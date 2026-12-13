@@ -23,4 +23,14 @@ export const registerJobs = async () => {
       fastifyInstance.log.error(err, "expireUnpaidBookings failed");
     }
   });
+
+  // Retry refunds Razorpay refused earlier (for example, not enough balance yet).
+  cron.schedule("*/30 * * * *", async () => {
+    try {
+      const result = await RazorpayService(fastifyInstance).retryFailedRefunds();
+      if (result.pending) fastifyInstance.log.info(result, "Retried failed refunds");
+    } catch (err) {
+      fastifyInstance.log.error(err, "retryFailedRefunds failed");
+    }
+  });
 };
