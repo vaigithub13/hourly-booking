@@ -70,7 +70,8 @@ export default async (fastify: FastifyInstance) => {
 				refund = await RazorpayService(fastify).refundOnCancellation(booking);
 			} catch (err: any) {
 				request.log.error({ bookingId: booking.id, err: err?.message }, "Refund failed; needs manual retry");
-				refund = { refunded: false, reason: "refund could not be started, support will follow up" };
+				// Keep the provider's message so support (and the app) can see why, e.g. "Payment provider error: ...".
+				refund = { refunded: false, reason: "refund could not be started, support will follow up", error: err?.message };
 			}
 			return { ...(booking.toJSON() as Record<string, unknown>), refund };
 		}
