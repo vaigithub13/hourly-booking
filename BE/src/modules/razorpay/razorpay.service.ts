@@ -6,6 +6,8 @@ import { BookingPayment, BookingPaymentStatus } from "./razorpay.model";
 import { isValidCheckoutSignature, rupeesToPaise } from "./razorpay.signature";
 
 const RAZORPAY_API = "https://api.razorpay.com/v1";
+/** failureReason prefix on a PAID payment whose refund Razorpay refused; retried by retryFailedRefunds. */
+export const REFUND_RETRY_PREFIX = "REFUND_RETRY:";
 
 interface RazorpayOrder {
 	id: string;
@@ -80,10 +82,30 @@ const RazorpayService = (instance: FastifyInstance) => {
 			})
 		);
 		payment.razorpayRefundId = refund.id;
+		payment.failureReason = null;
 		payment.refundAmountPaise = refund.amount;
 		payment.status = refund.status === "processed" ? BookingPaymentStatus.REFUNDED : BookingPaymentStatus.REFUND_PENDING;
 		await payment.save();
 		return payment;
+	};
+
+	/**
+	 * Refund, but never lose track of one Razorpay refused. Razorpay rejects a refund with
+	 * "invalid request sent" when the merchant balance can't cover it (common in test mode, and in
+	 * live mode before settlements). The payment keeps status PAID with a REFUND_RETRY marker, and
+	 * retryFailedRefunds (run on a schedule) tries again until it goes through.
+	 */
+	const tryRefund = async (payment: BookingPayment, amountPaise: number, reason: string) => {
+		try {
+			await refundPayment(payment, amountPaise, reason);
+			return { ok: true as const };
+		} catch (err: any) {
+			const message = err?.message || "unknown error";
+			instance.log.error({ bookingId: payment.bookingId, err: message }, "Refund failed; will retry automatically");
+			payment.failureReason = `${REFUND_RETRY_PREFIX}${amountPaise}: ${message}`.slice(0, 250);
+			await payment.save();
+			return { ok: false as const, error: message };
+		}
 	};
 
 	/**
@@ -125,7 +147,7 @@ const RazorpayService = (instance: FastifyInstance) => {
 			await booking.save();
 		} else if (booking && booking.status !== BookingStatus.CONFIRMED) {
 			instance.log.warn({ bookingId: booking.id, status: booking.status }, "Payment arrived for a booking that is no longer payable; refunding");
-			await refundPayment(payment, payment.amountPaise, "booking no longer available");
+			await tryRefund(payment, payment.amountPaise, "booking no longer available");
 		}
 		return payment;
 	};
@@ -246,7 +268,16 @@ const RazorpayService = (instance: FastifyInstance) => {
 			if (hoursBeforeCheckIn < cfg.fullRefundWindowHours) {
 				return { refunded: false, reason: `cancelled less than ${cfg.fullRefundWindowHours} hours before check-in` };
 			}
-			await refundPayment(payment, payment.amountPaise, "guest cancelled within refund window");
+			const result = await tryRefund(payment, payment.amountPaise, "guest cancelled within refund window");
+			if (!result.ok) {
+				return {
+					refunded: false,
+					retrying: true,
+					amountPaise: payment.amountPaise,
+					reason: "Your refund is queued and will be processed automatically",
+					error: result.error,
+				};
+			}
 			return { refunded: true, amountPaise: payment.refundAmountPaise, status: payment.status };
 		},
 
@@ -274,6 +305,21 @@ const RazorpayService = (instance: FastifyInstance) => {
 				);
 			}
 			return stale.length;
+		},
+
+		/** Retries refunds Razorpay refused earlier (see tryRefund). Run on a schedule. */
+		retryFailedRefunds: async () => {
+			const pending = await BookingPayment.findAll({
+				where: { status: BookingPaymentStatus.PAID, failureReason: { [Op.like]: `${REFUND_RETRY_PREFIX}%` } },
+			});
+			let refunded = 0;
+			for (const payment of pending) {
+				const amountPaise = parseInt((payment.failureReason || "").slice(REFUND_RETRY_PREFIX.length), 10);
+				if (!amountPaise) continue;
+				const result = await tryRefund(payment, amountPaise, "retry of an earlier refund");
+				if (result.ok) refunded++;
+			}
+			return { pending: pending.length, refunded };
 		},
 
 		getBookingPayments: async (userId: number, bookingId: number) => {
