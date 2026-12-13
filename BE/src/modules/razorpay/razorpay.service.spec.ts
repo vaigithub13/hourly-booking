@@ -147,7 +147,7 @@ tap.test("late payment for an expired booking is refunded in full", async (t) =>
 	(Booking as any).findByPk = async () => record({ id: 7, status: BookingStatus.CANCELLED });
 	const calls = stubApi({ "POST /payments/pay_1/refund": { id: "rfnd_1", amount: 45000, status: "processed" } });
 	await RazorpayService(instance).handleWebhook("payment.captured", { payment: { entity: { id: "pay_1", order_id: "order_1", amount: 45000, status: "captured" } } });
-	t.ok(calls.some((c) => c.url === "/payments/pay_1/refund" && c.body.amount === 45000));
+	t.ok(calls.some((c) => c.url === "/payments/pay_1/refund" && Object.keys(c.body).length === 0), "full refund sends an empty body");
 	t.equal(payment.status, BookingPaymentStatus.REFUNDED);
 });
 
@@ -199,7 +199,7 @@ tap.test("a refund Razorpay refuses is queued and retried later", async (t) => {
 	const calls = stubApi({ "POST /payments/pay_1/refund": { id: "rfnd_2", amount: 45000, status: "processed" } });
 	const result = await RazorpayService(instance).retryFailedRefunds();
 	t.same(result, { pending: 1, refunded: 1 });
-	t.equal(calls[0].body.amount, 45000);
+	t.same(calls[0].body, {});
 	t.equal(payment.status, BookingPaymentStatus.REFUNDED);
 	t.equal(payment.failureReason, null);
 });

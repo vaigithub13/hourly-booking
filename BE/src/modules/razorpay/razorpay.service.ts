@@ -73,14 +73,13 @@ const RazorpayService = (instance: FastifyInstance) => {
 		if (payment.status !== BookingPaymentStatus.PAID || !payment.razorpayPaymentId || amountPaise <= 0) {
 			return payment;
 		}
-		const refund = await callRazorpay<RazorpayRefund>((c) =>
-			c.post(`/payments/${payment.razorpayPaymentId}/refund`, {
-				amount: amountPaise,
-				speed: "normal",
-				notes: { bookingId: String(payment.bookingId), reason },
-				receipt: `refund_booking_${payment.bookingId}`,
-			})
-		);
+		// Keep the request as plain as the dashboard's own refund: an empty body is a full refund, and
+		// only a partial refund names an amount. Razorpay answered our earlier body (amount + speed +
+		// notes + receipt) with a bare 400 "invalid request sent" while the same refund from the
+		// dashboard went through. The booking id is already on the payment's order notes.
+		const body = amountPaise >= payment.amountPaise ? {} : { amount: amountPaise };
+		instance.log.info({ bookingId: payment.bookingId, amountPaise, reason }, "Requesting Razorpay refund");
+		const refund = await callRazorpay<RazorpayRefund>((c) => c.post(`/payments/${payment.razorpayPaymentId}/refund`, body));
 		payment.razorpayRefundId = refund.id;
 		payment.failureReason = null;
 		payment.refundAmountPaise = refund.amount;
@@ -245,10 +244,15 @@ const RazorpayService = (instance: FastifyInstance) => {
 			if ((event === "refund.processed" || event === "refund.failed") && refundEntity?.payment_id) {
 				const payment = await BookingPayment.findOne({ where: { razorpayPaymentId: refundEntity.payment_id } });
 				if (!payment) return;
-				if (event === "refund.processed") payment.status = BookingPaymentStatus.REFUNDED;
-				else {
-					payment.status = BookingPaymentStatus.PAID; // refund failed: money still with us, admin must retry
-					payment.failureReason = "refund failed";
+				if (event === "refund.processed") {
+					payment.status = BookingPaymentStatus.REFUNDED;
+					payment.razorpayRefundId = refundEntity.id ?? payment.razorpayRefundId;
+					payment.refundAmountPaise = refundEntity.amount ?? payment.refundAmountPaise;
+					payment.failureReason = null; // also stops a queued retry, e.g. after a refund from the dashboard
+				} else {
+					// Refund failed: the money is still with us, so queue it for retryFailedRefunds.
+					payment.status = BookingPaymentStatus.PAID;
+					payment.failureReason = `${REFUND_RETRY_PREFIX}${refundEntity.amount || payment.amountPaise}: refund.failed webhook`;
 				}
 				await payment.save();
 			}
